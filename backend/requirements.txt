@@ -1,0 +1,9 @@
+FastAPI==0.115.*
+uvicorn[standard]==0.30.*
+python-multipart==0.0.12
+opencv-python-headless==4.10.*
+numpy==1.26.*
+reportlab==4.2.*
+pillow==10.4.*
+# Optional heavy/AI deps — backend auto-falls back to mocks if absent:
+# paddleocr; paddlepaddle; google-generativeai
