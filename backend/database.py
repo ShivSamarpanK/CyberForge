@@ -36,6 +36,10 @@ def init_db():
     except Exception as e:
         print("rule seed error", e)
     c.commit()
+    for col in ("is_imported INTEGER DEFAULT 0", "is_wholesale INTEGER DEFAULT 0"):
+        try: c.execute(f"ALTER TABLE inspections ADD COLUMN {col}")
+        except Exception: pass
+    c.commit()
     # seed demo inspections if empty
     cur = c.execute("SELECT COUNT(*) n FROM inspections")
     if cur.fetchone()["n"] == 0:

@@ -6,8 +6,13 @@ def load_rules():
 
 def _present(v): return bool(v and str(v).strip())
 
-def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale=False, listing=None):
-    """Returns (findings list, verdict, coverage, next_action). No arbitrary score."""
+def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale=False, listing=None, ocr_empty=False):
+    """Returns (findings list, verdict, coverage, next_action).
+
+    ocr_empty=True means OCR captured no readable text at all: missing
+    declarations then go to REVIEW ("verify on physical pack") instead of
+    FAIL, since absent OCR text does not prove absent declaration.
+    No arbitrary score."""
     rules = load_rules()
     quality = quality or {}
     findings = []
@@ -35,16 +40,19 @@ def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale
         if chk.get("always_review"):
             add(r, "REVIEW", "—", "Deception screening needs officer judgement (Rule 23). Verify claims visually.", []); continue
         if chk.get("readability_check"):
-            if (quality.get("recommend_retake")) or ocr_conf < 0.5:
-                add(r, "REVIEW", f"conf {ocr_conf}", "Text legibility uncertain: " + "; ".join(quality.get("reasons", ["low OCR confidence"])), []); continue
+            if ocr_empty or (quality.get("recommend_retake")) or ocr_conf < 0.5:
+                add(r, "REVIEW", f"conf {ocr_conf}", "Text legibility uncertain: " + "; ".join(quality.get("reasons", ["no readable OCR text"] if ocr_empty else ["low OCR confidence"])), []); continue
             add(r, "PASS", f"conf {ocr_conf}", "Declarations legible and prominent.", []); continue
         if chk.get("pdp_check"):
-            if ocr_conf < 0.6:
+            if ocr_empty or ocr_conf < 0.6:
                 add(r, "REVIEW", "—", "PDP placement cannot be confirmed from OCR coverage; officer to verify panel.", []); continue
             add(r, "PASS", "PDP visible", "Key declarations present on principal display panel.", []); continue
         if chk.get("format_check") == "mrp":
             mrp = fields.get("mrp", "")
-            if not _present(mrp): add(r, "FAIL", "—", "MRP missing on retail package.", []); continue
+            if not _present(mrp):
+                if ocr_empty:
+                    add(r, "REVIEW", "—", "MRP not captured by OCR (no readable text) — verify on physical pack.", []); continue
+                add(r, "FAIL", "—", "MRP missing on retail package.", []); continue
             add(r, "PASS", f"Rs. {mrp}", "MRP declared; officer to confirm 'inclusive of all taxes' on pack.", []); continue
         flds = chk.get("fields", [])
         alt = chk.get("alt_fields", [])
@@ -75,6 +83,8 @@ def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale
                 add(r, "REVIEW", "—", r["description"] + " Not detected — officer to confirm applicability.", []); continue
             if rid == "LM-6-2" and (altgot):
                 add(r, "PASS", val, "Consumer-care contact found.", []); continue
+            if ocr_empty:
+                add(r, "REVIEW", "—", r["description"] + " OCR captured no readable text — verify on physical pack.", []); continue
             add(r, "FAIL", "—", r["description"] + " Not detected — definite applicable violation.", []); continue
 
     # cross-check listing -> convert to REVIEW notes appended as findings? handled separately; here verdict:
@@ -83,7 +93,9 @@ def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale
     else: verdict = "PASS"
     coverage = f"{passed + failed}/{applicable}" if applicable else "0/0"
     # next best action
-    if quality.get("recommend_retake"):
+    if ocr_empty:
+        nba = "OCR captured no readable text — retake image(s) clearly or enter declarations manually below."
+    elif quality.get("recommend_retake"):
         nba = "Retake image — " + "; ".join(quality.get("reasons", ["poor quality"])) + "."
     elif any(f["rule_id"] == "LM-6-1-c" and f["status"] != "PASS" for f in findings):
         nba = "Capture rear/side panel showing net quantity clearly."

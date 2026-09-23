@@ -64,6 +64,11 @@ def one(iid: str):
     if not r: c.close(); raise HTTPException(404, "Not found")
     d = dict(r)
     d["images"] = [dict(x) for x in c.execute("SELECT * FROM images WHERE inspection_id=?", (iid,)).fetchall()]
+    for im in d["images"]:
+        try:
+            im["url"] = f"/uploads/{os.path.basename(im.get('path') or '')}"
+        except Exception:
+            im["url"] = ""
     ocrs = [dict(x) for x in c.execute("SELECT * FROM ocr_results WHERE inspection_id=?", (iid,)).fetchall()]
     for o in ocrs:
         try: o["boxes"] = json.loads(o.get("boxes_json") or "[]")
@@ -87,7 +92,7 @@ async def analyze(front: UploadFile = File(None), back: UploadFile = File(None),
                   officer: str = Form("Insp. R. Sharma"), product_hint: str = Form(""),
                   is_imported: bool = Form(False), is_wholesale: bool = Form(False)):
     iid = "INS-2026-" + uuid.uuid4().hex[:4].upper()
-    saved, all_lines, combined, qualities = [], [], "", {}
+    saved, all_lines, combined, qualities, ocr_sides = [], [], "", {}, []
     for label, f in (("front", front), ("back", back), ("side", side)):
         if not f: continue
         ext = os.path.splitext(f.filename or "")[1] or ".jpg"
@@ -97,8 +102,11 @@ async def analyze(front: UploadFile = File(None), back: UploadFile = File(None),
         q = quality_check(p)
         qualities[label] = q
         o = run_ocr(p)
+        saved[-1]["ocr_engine"] = o.get("engine", "")
         all_lines += [{**l, "side": label} for l in o["lines"]]
         combined += " " + o["text"]
+        ocr_sides.append({"side": label, "engine": o.get("engine", ""), "text": o["text"],
+                          "avg_conf": o["avg_conf"], "note": o.get("note", "")})
         c = conn()
         c.execute("INSERT INTO images (inspection_id,side,path,quality_json) VALUES (?,?,?,?)", (iid, label, p, json.dumps(q)))
         c.execute("INSERT INTO ocr_results (inspection_id,side,text,boxes_json,avg_conf) VALUES (?,?,?,?,?)",
@@ -108,23 +116,27 @@ async def analyze(front: UploadFile = File(None), back: UploadFile = File(None),
         raise HTTPException(400, "Upload at least one package image (front/back/side).")
     fields = extract_fields(combined)
     if product_hint and not fields.get("product_name"): fields["product_name"] = product_hint
-    avg_conf = round(sum(1 for _ in all_lines)/max(1, len(all_lines)) * 0.92, 3) if all_lines else 0.5
+    confs = [l.get("conf", 0) for l in all_lines if isinstance(l.get("conf"), (int, float))]
+    avg_conf = round(sum(confs) / len(confs), 3) if confs else 0.0
+    ocr_empty = not combined.strip()
     worst_q = max(qualities.values(), key=lambda q: 1 if q.get("recommend_retake") else 0) if qualities else {}
-    findings, verdict, coverage, nba, counts = evaluate(fields, ocr_conf=0.9 if all_lines else 0.4,
-                                                       quality=worst_q, is_imported=is_imported, is_wholesale=is_wholesale)
+    findings, verdict, coverage, nba, counts = evaluate(fields, ocr_conf=avg_conf,
+                                                       quality=worst_q, is_imported=is_imported, is_wholesale=is_wholesale,
+                                                       ocr_empty=ocr_empty)
     findings = link_evidence(findings, all_lines)
     now = datetime.datetime.now().isoformat(timespec="seconds")
     c = conn()
-    c.execute("INSERT INTO inspections (id,officer,product_name,status,verdict,coverage,created_at,images_json,next_action,demo) VALUES (?,?,?,?,?,?,?,?,?,0)",
+    c.execute("INSERT INTO inspections (id,officer,product_name,status,verdict,coverage,created_at,images_json,next_action,demo,is_imported,is_wholesale) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
               (iid, officer, fields.get("product_name") or product_hint or "Unknown product", "completed", verdict, coverage, now,
-               json.dumps(saved), nba))
+               json.dumps(saved), nba, 0, 1 if is_imported else 0, 1 if is_wholesale else 0))
     c.execute("INSERT OR REPLACE INTO extracted_fields VALUES (?,?)", (iid, json.dumps(fields)))
     for f in findings:
         c.execute("INSERT INTO findings (inspection_id,rule_id,reference,status,detected_value,explanation,evidence_json) VALUES (?,?,?,?,?,?,?)",
                   (iid, f["rule_id"], f["reference"], f["status"], f["detected_value"], f["explanation"], json.dumps(f["evidence"])))
     c.commit(); c.close()
     return {"inspection_id": iid, "verdict": verdict, "coverage": coverage, "fields": fields,
-            "findings": findings, "quality": qualities, "next_action": nba, "counts": counts}
+            "findings": findings, "quality": qualities, "next_action": nba, "counts": counts,
+            "ocr": ocr_sides, "ocr_empty": ocr_empty}
 
 @app.post("/inspection/compare")
 def compare(b: CompareIn):
@@ -140,6 +152,39 @@ def compare(b: CompareIn):
     c.execute("UPDATE inspections SET listing_json=? WHERE id=?", (json.dumps(listing), b.inspection_id))
     c.commit(); c.close()
     return {"conflicts": conflicts}
+
+class FieldsIn(BaseModel):
+    fields: dict
+
+@app.put("/inspection/{iid}/fields")
+def update_fields(iid: str, b: FieldsIn):
+    """Officer corrects/adds declarations read from the physical pack, then
+    rules are re-evaluated. Manual entries are the source of truth."""
+    d = one(iid)  # 404 if missing
+    fields = {k: str(v or "").strip() for k, v in (b.fields or {}).items()}
+    fields["_corrected_by_officer"] = "yes"
+    lines = []
+    for o in d.get("ocr", []):
+        for ln in (o.get("boxes") or []):
+            lines.append({**ln, "side": o.get("side")})
+    confs = [l.get("conf", 0) for l in lines if isinstance(l.get("conf"), (int, float))]
+    avg = round(sum(confs) / len(confs), 3) if confs else 0.0
+    ocr_empty = not any((o.get("text") or "").strip() for o in d.get("ocr", []))
+    row = conn().execute("SELECT is_imported, is_wholesale FROM inspections WHERE id=?", (iid,)).fetchone()
+    findings, verdict, coverage, nba, counts = evaluate(
+        fields, ocr_conf=avg, quality={}, is_imported=bool(row["is_imported"]) if row else False,
+        is_wholesale=bool(row["is_wholesale"]) if row else False, ocr_empty=ocr_empty)
+    findings = link_evidence(findings, lines)
+    c = conn()
+    c.execute("INSERT OR REPLACE INTO extracted_fields VALUES (?,?)", (iid, json.dumps(fields)))
+    c.execute("DELETE FROM findings WHERE inspection_id=?", (iid,))
+    for f in findings:
+        c.execute("INSERT INTO findings (inspection_id,rule_id,reference,status,detected_value,explanation,evidence_json) VALUES (?,?,?,?,?,?,?)",
+                  (iid, f["rule_id"], f["reference"], f["status"], f["detected_value"], f["explanation"], json.dumps(f["evidence"])))
+    c.execute("UPDATE inspections SET product_name=?, verdict=?, coverage=?, next_action=? WHERE id=?",
+              (fields.get("product_name") or d.get("product_name"), verdict, coverage, nba, iid))
+    c.commit(); c.close()
+    return one(iid)
 
 @app.post("/inspection/physical")
 def physical(b: PhysicalIn):

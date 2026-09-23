@@ -22,19 +22,24 @@ export default function NewInspection() {
   const [side, setSide] = useState<any>(null)
   const [hint, setHint] = useState('')
   const [busy, setBusy] = useState('')
+  const [err, setErr] = useState('')
   const nav = useNavigate()
   const analyze = async () => {
-    if (!front && !back && !side) { alert('Please upload at least one package image.'); return }
+    if (!front && !back && !side) { setErr('Please upload at least one package image.'); return }
+    if (busy) return
+    setErr('')
     setBusy('Step 1/5: Image quality check (OpenCV)...')
     const fd = new FormData()
     if (front) fd.append('front', front); if (back) fd.append('back', back); if (side) fd.append('side', side)
     fd.append('officer', localStorage.getItem('officer') || 'Officer'); fd.append('product_hint', hint)
     try {
       setBusy('Step 2/5: PaddleOCR reading text... Step 3/5: Gemini structuring...')
-      const r = await api.post('/inspection/analyze', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
-      setBusy('Step 4/5: Rule engine + evidence linking...')
-      setTimeout(() => nav(`/inspection/${r.data.inspection_id}`), 600)
-    } catch (e: any) { alert(e?.response?.data?.detail || 'Analysis failed. Is backend running on :8000?'); setBusy('') }
+      const r = await api.post('/inspection/analyze', fd, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 180000 })
+      const iid = r.data?.inspection_id
+      if (!iid) throw new Error('Backend did not return an inspection ID')
+      setBusy('Step 5/5: Opening results...')
+      nav(`/inspection/${iid}`, { replace: true })
+    } catch (e: any) { setErr(e?.response?.data?.detail || e?.message || 'Analysis failed. Is backend running on :8000?'); setBusy('') }
   }
   return (
     <div className="flex bg-slate-100 min-h-screen"><Sidebar />
@@ -47,8 +52,9 @@ export default function NewInspection() {
           <Pick label="Back Image" file={back} set={setBack} />
           <Pick label="Side Image" file={side} set={setSide} />
         </div>
-        <button onClick={analyze} className="big-btn bg-blue-600 text-white w-full mt-6">🔍 ANALYZE PACKAGE</button>
+        <button onClick={analyze} disabled={!!busy} className="big-btn bg-blue-600 text-white w-full mt-6 disabled:opacity-60">{busy ? '⏳ ANALYZING...' : '🔍 ANALYZE PACKAGE'}</button>
         {busy && <div className="card mt-4 text-2xl font-bold text-navy">⏳ {busy}</div>}
+        {err && <div className="card mt-4 text-xl font-bold text-red-700">⚠ {err}</div>}
         <div className="mt-3 text-lg opacity-70">Pipeline: OpenCV quality → PaddleOCR → Gemini JSON → Rules → PASS/FAIL/REVIEW → PDF</div>
       </main></div>
   )
