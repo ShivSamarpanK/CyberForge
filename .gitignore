@@ -1,0 +1,23 @@
+# ---- Python ----
+backend/venv/
+**/venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+# ---- local runtime (never commit) ----
+*.db
+*.db-journal
+.env
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/reports/*
+!backend/reports/.gitkeep
+backend/tests/_tmp/*
+!backend/tests/_tmp/.gitkeep
+# ---- Node ----
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+# ---- OS ----
+.DS_Store
+Thumbs.db
