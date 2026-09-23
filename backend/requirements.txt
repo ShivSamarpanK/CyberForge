@@ -1,9 +1,22 @@
+# ---- MetriSure backend — core runtime deps ----
 FastAPI==0.115.*
 uvicorn[standard]==0.30.*
 python-multipart==0.0.12
 opencv-python-headless==4.10.*
 numpy==1.26.*
-reportlab==4.2.*
 pillow==10.4.*
-# Optional heavy/AI deps — backend auto-falls back to mocks if absent:
-# paddleocr; paddlepaddle; google-generativeai
+reportlab==4.2.*
+# OCR engine (Python wrapper). NOTE: this does NOT install the Tesseract
+# Windows executable itself. Install that separately (e.g. via winget:
+#   winget install --exact --id UB-Mannheim.TesseractOCR
+# ) and make sure it is reachable via PATH, the TESSERACT_CMD environment
+# variable, or a standard install location (C:\Program Files\Tesseract-OCR).
+pytesseract==0.3.*
+# ---- test tooling ----
+pytest==8.*
+httpx==0.27.*
+# ---- OPTIONAL (auto-detected; backend works without them) ----
+# PaddleOCR (alternative OCR engine, heavy):
+# paddleocr; paddlepaddle
+# Gemini (optional structuring of OCR text into fields):
+# google-generativeai

@@ -16,6 +16,7 @@ def quality_check(path: str):
     _, _th = cv2.threshold(denoised, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     brightness = float(np.mean(gray))
+    contrast = float(np.std(gray))
     reasons = []
     if blur < 60: reasons.append(f"Image is blurred (sharpness {blur:.0f} < 60)")
     if brightness < 50: reasons.append(f"Too dark (brightness {brightness:.0f})")
@@ -29,6 +30,18 @@ def quality_check(path: str):
         except Exception:
             pass
     status = "OK" if not reasons else "RETAKE"
+    # Extra diagnostics for the OCR pipeline (additive; rule-engine keys above unchanged).
+    notes = []
+    if max(h, w) < 600: notes.append(f"low resolution ({w}x{h}); OCR may be unreliable")
+    if contrast < 30: notes.append(f"low contrast ({contrast:.0f})")
+    if blur < 40 or max(h, w) < 320:
+        image_quality = "POOR"
+    elif notes or reasons:
+        image_quality = "WARNING"
+    else:
+        image_quality = "OK"
     return {"status": status, "reasons": reasons, "blur": round(blur,1), "brightness": round(brightness,1),
             "deskew_angle": round(angle,2), "recommend_retake": bool(reasons),
+            "width": w, "height": h, "contrast": round(contrast,1),
+            "image_quality": image_quality, "quality_notes": notes,
             "note": "Preprocessed: resize+grayscale+denoise+Otsu threshold."}

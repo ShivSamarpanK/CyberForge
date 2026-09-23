@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS extracted_fields (inspection_id TEXT PRIMARY KEY, fie
 CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY AUTOINCREMENT, inspection_id TEXT, rule_id TEXT, reference TEXT, status TEXT, detected_value TEXT, explanation TEXT, evidence_json TEXT);
 CREATE TABLE IF NOT EXISTS rules (rule_id TEXT PRIMARY KEY, reference TEXT, name TEXT, category TEXT, severity TEXT, applicability TEXT, active INTEGER, description TEXT);
 CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, inspection_id TEXT, path TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS audit_trail (id INTEGER PRIMARY KEY AUTOINCREMENT, inspection_id TEXT, field_name TEXT, old_value TEXT, new_value TEXT, changed_by TEXT, changed_at TEXT, source TEXT);
+CREATE TABLE IF NOT EXISTS verification_checks (inspection_id TEXT, kind TEXT, confirmed INTEGER, officer TEXT, checked_at TEXT, PRIMARY KEY (inspection_id, kind));
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, email TEXT, officer TEXT, created_at TEXT, expires_at TEXT);
 """
 
 def conn():
@@ -21,11 +24,14 @@ def conn():
 def init_db():
     c = conn()
     c.executescript(SCHEMA)
-    # seed officer
+    # Seed officer (DEMO credentials). Password is stored HASHED, never plaintext.
+    # Override the demo password via the DEMO_PASSWORD environment variable.
+    import auth as _auth
     try:
-        c.execute("INSERT OR IGNORE INTO users (name,email,password) VALUES (?,?,?)",
-                  ("Insp. R. Sharma", "officer@metrisure.in", "metrisure123"))
-    except Exception: pass
+        _auth.ensure_user(c, "Insp. R. Sharma", "officer@metrisure.in",
+                          os.getenv("DEMO_PASSWORD", "metrisure123"))
+    except Exception as e:
+        print("user seed error", e)
     # seed rules
     try:
         with open(os.path.join(os.path.dirname(__file__), "rules", "rules.json")) as f:
@@ -39,6 +45,23 @@ def init_db():
     for col in ("is_imported INTEGER DEFAULT 0", "is_wholesale INTEGER DEFAULT 0"):
         try: c.execute(f"ALTER TABLE inspections ADD COLUMN {col}")
         except Exception: pass
+    # Per-side OCR provenance (engine/status/winning-variant). Boxes themselves
+    # stay in boxes_json with per-line engine/variant tags.
+    for col in ("engine TEXT DEFAULT ''", "status TEXT DEFAULT ''", "variant TEXT DEFAULT ''"):
+        try: c.execute(f"ALTER TABLE ocr_results ADD COLUMN {col}")
+        except Exception: pass
+    # Findings must retain name/source/confidence across reloads (Stage 2 contract).
+    for col in ("name TEXT DEFAULT ''", "source TEXT DEFAULT ''", "confidence REAL DEFAULT 0"):
+        try: c.execute(f"ALTER TABLE findings ADD COLUMN {col}")
+        except Exception: pass
+    try:
+        rules = json.load(open(os.path.join(os.path.dirname(__file__), "rules", "rules.json")))
+        names = {r["rule_id"]: r["name"] for r in rules}
+        for rid, nm in names.items():
+            c.execute("UPDATE findings SET name=? WHERE rule_id=? AND (name IS NULL OR name='')",
+                      (nm, rid))
+    except Exception as e:
+        print("findings backfill error", e)
     c.commit()
     # seed demo inspections if empty
     cur = c.execute("SELECT COUNT(*) n FROM inspections")
