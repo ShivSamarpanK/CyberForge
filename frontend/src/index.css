@@ -1,6 +1,36 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-body { font-size: 18px; }
-.big-btn { @apply text-xl font-bold rounded-2xl px-8 py-4; }
+
+/* MetriSure shared typography scale (single source of truth).
+   Font family, colors, theme and layout are unchanged — only sizes.
+   Compact but clearly visible: minimum 12px for metadata. */
+body { font-size: 14px; }
+
+/* Page headings: 24px bold */
+.page-h { font-size: 24px; line-height: 2rem; font-weight: 700; }
+/* Section headings: 18px bold */
+.sec-h { font-size: 18px; line-height: 1.6rem; font-weight: 700; }
+/* Card/KPI titles: 15px semibold */
+.kpi-title { font-size: 15px; line-height: 1.4rem; font-weight: 600; }
+/* Hero headings: 16px bold */
+.hero-h { font-size: 16px; line-height: 1.5rem; font-weight: 700; }
+/* Normal body text: 14px */
+.body-t { font-size: 14px; line-height: 1.55rem; }
+/* Secondary text: 13px */
+.secondary-t { font-size: 13px; line-height: 1.35rem; }
+/* Small metadata/helper text: 12px */
+.meta-t { font-size: 12px; line-height: 1.25rem; }
+/* Sidebar section labels: 12px */
+.side-sec { font-size: 12px; letter-spacing: 0.1em; font-weight: 700; }
+/* Buttons: 14px semibold */
+.btn-t { font-size: 14px; font-weight: 600; }
+/* Input/search text: 14px */
+.input-t { font-size: 14px; }
+/* Status badges: 12px semibold */
+.badge-t { font-size: 12px; font-weight: 600; }
+/* KPI numbers: 34px bold */
+.kpi-num { font-size: 34px; line-height: 1.1; font-weight: 700; }
+
+.big-btn { @apply text-[14px] font-semibold rounded-2xl px-8 py-4; }
 .card { @apply bg-white rounded-2xl shadow p-6; }

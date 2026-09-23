@@ -6,6 +6,7 @@ export default defineConfig({
     '/auth': 'http://localhost:8000', '/inspections': 'http://localhost:8000',
     '/inspection': 'http://localhost:8000', '/rules': 'http://localhost:8000',
     '/report': 'http://localhost:8000', '/uploads': 'http://localhost:8000',
-    '/dashboard': 'http://localhost:8000', '/system': 'http://localhost:8000'
+    '/dashboard': 'http://localhost:8000', '/system': 'http://localhost:8000',
+    '/review-queue': 'http://localhost:8000'
   }}
 })

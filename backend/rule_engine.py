@@ -45,20 +45,27 @@ def _present(v):
 
 
 def _tier(name, fields, meta):
-    """Return (tier, value, source, conf) for a field."""
+    """Return (tier, value, source, conf) for a field.
+
+    meta entries may carry source/confidence plus verified=True when the
+    officer explicitly confirmed the value (even an unchanged OCR value).
+    Officer-confirmed values are conclusive evidence, exactly like
+    officer-entered ones.
+    """
     v = str(fields.get(name, "") or "").strip()
     m = (meta or {}).get(name, {}) or {}
     src = m.get("source", "")
+    verified = bool(m.get("verified", False)) or src == "OFFICER"
     try:
         conf = float(m.get("confidence", 0.0))
     except Exception:
         conf = 0.0
-    if v and src == "OFFICER":
-        return ("conclusive", v, src, conf or 1.0)
+    if v and verified:
+        return ("conclusive", v, src or "OFFICER", conf or 1.0)
     if v:
         return ("machine", v, src or "OCR", conf or 0.5)
-    if src == "OFFICER":
-        return ("confirmed-absent", "", src, 1.0)
+    if verified:
+        return ("confirmed-absent", "", src or "OFFICER", 1.0)
     return ("missing", "", src, 0.0)
 
 
@@ -348,7 +355,7 @@ def evaluate(fields, ocr_conf=1.0, quality=None, is_imported=False, is_wholesale
         verdict = "PASS"
     coverage = f"{passed + failed}/{applicable}" if applicable else "0/0"
 
-    officer_inputs = any((m.get("source") == "OFFICER")
+    officer_inputs = any((m.get("source") == "OFFICER" or m.get("verified", False))
                          for m in (field_meta or {}).values()
                          if isinstance(m, dict))
     if ocr_empty and not officer_inputs:

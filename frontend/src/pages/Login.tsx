@@ -23,14 +23,14 @@ export default function Login() {
     <div className="min-h-screen bg-navy flex items-center justify-center p-6">
       <div className="bg-white rounded-3xl shadow-2xl p-10 w-full max-w-xl">
         <div className="text-4xl font-extrabold text-navy">⚖️ MetriSure</div>
-        <div className="text-xl mb-6">AI-powered Legal Metrology inspection</div>
-        <label className="text-xl font-bold">Email / Username</label>
-        <input value={email} onChange={e => setEmail(e.target.value)} className="w-full text-xl border-2 rounded-2xl px-4 py-3 mb-4" />
-        <label className="text-xl font-bold">Password</label>
-        <input type="password" value={pw} onChange={e => setPw(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') go() }} className="w-full text-xl border-2 rounded-2xl px-4 py-3 mb-4" />
-        {err && <div className="text-red-600 text-lg mb-3">{err}</div>}
+        <div className="secondary-t mb-6">AI-powered Legal Metrology inspection</div>
+        <label className="body-t font-bold">Email / Username</label>
+        <input value={email} onChange={e => setEmail(e.target.value)} className="w-full input-t border-2 rounded-2xl px-4 py-3 mb-4" />
+        <label className="body-t font-bold">Password</label>
+        <input type="password" value={pw} onChange={e => setPw(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') go() }} className="w-full input-t border-2 rounded-2xl px-4 py-3 mb-4" />
+        {err && <div className="text-red-600 body-t mb-3">{err}</div>}
         <button onClick={go} disabled={busy} className="big-btn w-full bg-blue-600 text-white disabled:opacity-60">{busy ? '⏳ Signing in...' : '🔑 LOGIN'}</button>
-        <div className="mt-3 text-base opacity-70">DEMO login: officer@metrisure.in / metrisure123</div>
+        <div className="mt-3 meta-t opacity-70">DEMO login: officer@metrisure.in / metrisure123</div>
       </div>
     </div>
   )

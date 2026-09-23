@@ -1,9 +1,13 @@
 """Physical quantity parsing, unit normalization and comparison.
 
-Supported: mg/g/kg (mass), ml/L (volume), count/pieces units. Incompatible
-units are never compared numerically. No legal tolerance/MPE is applied here:
-without a configured commodity-specific tolerance the outcome is REVIEW
-("manual verification required").
+Supported: mg/g/kg (mass), ml/L (volume), count/pieces units.
+- Unparseable input -> REVIEW (insufficient evidence, never compared).
+- Incompatible unit kinds (e.g. declared grams vs measured millilitres) ->
+  FAIL: a conclusive, categorical mismatch that can never reconcile. This is
+  a measurement-stage failure, not a legal-tolerance judgement.
+- Comparable values -> REVIEW with normalized numbers: without a configured
+  commodity-specific tolerance/MPE no numeric difference is ever declared a
+  legal violation ("manual verification required").
 """
 import re
 
@@ -71,13 +75,26 @@ def compare_quantities(declared_raw, actual_raw):
     nd, base, kind_d = normalize(dv, du)
     na, _, kind_a = normalize(av, au)
     if kind_d != kind_a or kind_d in ("unknown", "none"):
+        # Both kinds known but different -> conclusive categorical mismatch.
+        # Anything involving an unrecognized unit stays REVIEW (may be an OCR
+        # typo, not proof of anything).
+        if kind_d in ("mass", "volume", "count") and kind_a in ("mass", "volume", "count"):
+            return {"declared_value": dv, "declared_unit": du,
+                    "actual_value": av, "actual_unit": au,
+                    "normalized_declared_value": None,
+                    "normalized_actual_value": None, "base_unit": None,
+                    "absolute_difference": None, "percentage_difference": None,
+                    "compatible": False, "status": "FAIL",
+                    "note": f"Incompatible units ('{du or '—'}' vs '{au or '—'}') — "
+                            "declared and measured quantities can never reconcile. "
+                            "Officer review required."}
         return {"declared_value": dv, "declared_unit": du,
                 "actual_value": av, "actual_unit": au,
                 "normalized_declared_value": None,
                 "normalized_actual_value": None, "base_unit": None,
                 "absolute_difference": None, "percentage_difference": None,
                 "compatible": False, "status": "REVIEW",
-                "note": f"Incompatible units ('{du or '—'}' vs '{au or '—'}') — "
+                "note": f"Unrecognized unit ('{du or '—'}' vs '{au or '—'}') — "
                         "cannot compare numerically. Manual verification required."}
     diff = abs(na - nd)
     pct = (diff / nd * 100.0) if nd else None

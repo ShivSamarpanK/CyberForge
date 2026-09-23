@@ -207,7 +207,7 @@ def test_1000ml_vs_1l():
 
 def test_incompatible_units():
     r = compare_quantities("500 g", "500 ml")
-    assert not r["compatible"] and r["status"] == "REVIEW"
+    assert not r["compatible"] and r["status"] == "FAIL"
     assert "ncompatible" in r["note"]
 
 
@@ -305,16 +305,15 @@ def test_listing_conflict_moves_pass_to_review(client):
         d = client.get(f"/inspection/{iid}").json()
         assert d["verdict"] == "REVIEW"  # persisted
         assert d["listing_json"]["conflicts"][0]["field"] == "mrp"
-        # no conflict -> verdict untouched
-        db = database.conn()
-        db.execute("UPDATE inspections SET verdict='FAIL' WHERE id=?", (iid,))
-        db.commit(); db.close()
+        # no conflict -> verdict recomputed centrally from actual stage states
+        # (rule findings here are REVIEW, so REVIEW — never an invented PASS,
+        # and a hand-edited stale verdict is not preserved over real states)
         r2 = client.post("/inspection/compare",
                          json={"inspection_id": iid,
                                "listing": {"mrp": "", "product_name": "", "net_quantity": "",
                                            "manufacturer": ""}})
         assert r2.json()["conflicts"] == []
-        assert client.get(f"/inspection/{iid}").json()["verdict"] == "FAIL"
+        assert client.get(f"/inspection/{iid}").json()["verdict"] == "REVIEW"
     finally:
         _cleanup(client, iid)
 

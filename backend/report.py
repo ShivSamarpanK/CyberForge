@@ -61,9 +61,16 @@ def _src_label(rec):
     if not isinstance(rec, dict):
         return ""
     src = rec.get("source", "")
+    by = rec.get("verified_by", "")
+    who = f" by {by}" if by else ""
+    if rec.get("verification") == "corrected":
+        return f"OFFICER VERIFIED (corrected){who}"
+    if rec.get("verification") == "marked_missing":
+        return f"OFFICER VERIFIED missing{who}"
+    if rec.get("verification") == "confirmed":
+        return f"OCR, officer-confirmed{who}"
     if src == "OFFICER":
-        by = rec.get("verified_by", "")
-        return f"OFFICER VERIFIED{(' by ' + by) if by else ''}"
+        return f"OFFICER VERIFIED{who}"
     if src == "GEMINI":
         return "GEMINI (structured from OCR text — not a legal decision)"
     if src:
@@ -147,6 +154,7 @@ def build_pdf(path, data):
             ("Percentage difference",
              f"{phys.get('percentage_difference')}%" if phys.get("percentage_difference") is not None else "—"),
             ("Outcome", f"{phys.get('status', 'REVIEW')} — {phys.get('note', '')}"),
+            ("Performed by", f"{phys.get('officer', '—')} at {phys.get('checked_at', '—')}"),
         ], widths=(2 * inch, 4.5 * inch)))
     else:
         els.append(Paragraph("No physical measurement recorded.", st["Normal"]))

@@ -4,6 +4,7 @@ import Login from './pages/Login'
 import Dashboard from './pages/Dashboard'
 import NewInspection from './pages/NewInspection'
 import Workspace from './pages/Workspace'
+import ReviewQueue from './pages/ReviewQueue'
 import { History, EvidenceRepo, Rules, Reports, Analytics, Settings } from './pages/Misc'
 import { isAuthed } from './services/api'
 
@@ -23,6 +24,7 @@ export default function App() {
         <Route path="/new" element={guard(<NewInspection />)} />
         <Route path="/inspection/:id" element={guard(<Workspace />)} />
         <Route path="/history" element={guard(<History />)} />
+        <Route path="/review" element={guard(<ReviewQueue />)} />
         <Route path="/active" element={guard(<History activeOnly />)} />
         <Route path="/evidence" element={guard(<EvidenceRepo />)} />
         <Route path="/rules" element={guard(<Rules />)} />

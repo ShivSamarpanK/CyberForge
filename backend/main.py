@@ -107,7 +107,8 @@ ALLOWED_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def _new_inspection_id() -> str:
-    return "INS-" + uuid.uuid4().hex[:12].upper()
+    # Collision-safe full-UUID id. Old short ids remain valid (TEXT primary key).
+    return "INS-" + uuid.uuid4().hex.upper()
 
 
 def _validate_upload(up: UploadFile, side: str) -> tuple[bytes, str]:
@@ -178,7 +179,10 @@ def _field_meta(rich):
     for k, rec in (rich or {}).items():
         if isinstance(rec, dict) and "value" in rec:
             meta[k] = {"source": rec.get("source", ""),
-                       "confidence": rec.get("confidence", 0.0)}
+                       "confidence": rec.get("confidence", 0.0),
+                       "verified": bool(rec.get("verified_by")) or
+                                   rec.get("verification") in ("confirmed", "corrected",
+                                                               "marked_missing")}
     return meta
 
 
@@ -231,6 +235,62 @@ def _store_evaluation(iid, flat, rich, findings, verdict, coverage, nba, product
     c.execute("UPDATE inspections SET product_name=?, verdict=?, coverage=?, next_action=? WHERE id=?",
               (pname, verdict, coverage, nba, iid))
     c.commit(); c.close()
+
+
+def _rule_verdict_from_findings(iid):
+    """Rules-stage verdict derived from currently stored findings."""
+    from verdict import rule_verdict_from_statuses
+    c = conn()
+    try:
+        rows = c.execute("SELECT status FROM findings WHERE inspection_id=?", (iid,)).fetchall()
+    finally:
+        c.close()
+    return rule_verdict_from_statuses([r["status"] for r in rows])
+
+
+def _persisted_stage_states(iid):
+    """Listing conflicts + physical status as currently stored (for the
+    central verdict, so re-evaluation never erases another stage's state)."""
+    c = conn()
+    try:
+        lrow = c.execute("SELECT listing_json FROM inspections WHERE id=?", (iid,)).fetchone()
+        prow = c.execute("SELECT physical_json FROM inspections WHERE id=?", (iid,)).fetchone()
+    finally:
+        c.close()
+    conflicts, phys_status = [], None
+    try:
+        lj = json.loads((lrow["listing_json"] if lrow else None) or "null")
+        if isinstance(lj, dict):
+            conflicts = lj.get("conflicts") or []
+    except Exception:
+        pass
+    try:
+        pj = json.loads((prow["physical_json"] if prow else None) or "null")
+        if isinstance(pj, dict):
+            phys_status = pj.get("status")
+    except Exception:
+        pass
+    return conflicts, phys_status
+
+
+def _finalize(iid, flat, rich, findings, rule_verdict, coverage, rule_nba,
+              product_fallback=""):
+    """Store one evaluation through the CENTRAL verdict calculation.
+
+    Combines the fresh rule verdict with persisted listing/physical states,
+    so a later rule re-evaluation can never erase a REVIEW/FAIL produced by
+    another stage. Returns (verdict, nba) as stored.
+    """
+    from verdict import calculate_overall_verdict
+    conflicts, phys_status = _persisted_stage_states(iid)
+    overall = calculate_overall_verdict(rule_verdict, conflicts, phys_status)
+    verdict = overall["verdict"]
+    nba = rule_nba
+    if verdict != rule_verdict and overall["reasons"]:
+        nba = rule_nba + " Also: " + "; ".join(overall["reasons"]) + "."
+    _store_evaluation(iid, flat, rich, findings, verdict, coverage, nba,
+                      product_fallback=product_fallback)
+    return verdict, nba
 
 @app.get("/system/health")
 def system_health():
@@ -431,9 +491,153 @@ async def analyze(request: Request, front: UploadFile = File(None), back: Upload
     c.execute("INSERT OR REPLACE INTO extracted_fields VALUES (?,?)", (iid, json.dumps(rich)))
     _insert_findings(c, iid, findings)
     c.commit(); c.close()
+    # Authoritative verdict via the central calculation (no listing/physical
+    # state exists yet for a fresh inspection, but the path is identical).
+    verdict, nba = _finalize(iid, flat, rich, findings, verdict, coverage, nba,
+                             product_fallback=field_value(rich, "product_name") or product_hint)
     return {"inspection_id": iid, "verdict": verdict, "coverage": coverage, "fields": rich,
             "findings": findings, "quality": qualities, "next_action": nba, "counts": counts,
             "ocr": ocr_sides, "ocr_empty": ocr_empty}
+
+@app.get("/inspection/{iid}/faces")
+def face_comparison(iid: str, user: dict = Depends(require_officer)):
+    """Package-face comparison (FRONT/BACK/SIDE) for key declarations.
+
+    Computed on demand from stored per-side OCR using the same conservative
+    extractor. Mismatches are potential inconsistencies for officer review,
+    never automatic legal violations; the inspection verdict is untouched."""
+    from crossview import compare_faces
+    c = conn()
+    exists = c.execute("SELECT id FROM inspections WHERE id=?", (iid,)).fetchone()
+    if not exists:
+        c.close()
+        raise HTTPException(404, "Not found")
+    rows = c.execute("SELECT side, text, boxes_json, avg_conf, engine FROM ocr_results WHERE inspection_id=?",
+                     (iid,)).fetchall()
+    c.close()
+    sides = {}
+    for r in rows:
+        try:
+            lines = json.loads(r["boxes_json"] or "[]")
+        except Exception:
+            lines = []
+        if not lines and not (r["text"] or "").strip():
+            continue
+        sides[r["side"]] = {"lines": lines, "engine": r["engine"] or ""}
+    result = compare_faces(sides)
+    result["inspection_id"] = iid
+    return result
+
+
+def _review_items_for(iid, product, findings, verifications, listing_json,
+                      physical_json, faces):
+    """Build this inspection's NEEDS REVIEW items from stored Stage-1 data."""
+    items = []
+    for fc in (faces.get("fields", []) if faces else []):
+        if fc.get("status") == "CONFLICT":
+            parts = [f"{s.upper()} “{v}”" for s, v in fc["values"].items() if v]
+            items.append({"inspection_id": iid, "product": product, "kind": "CONFLICTS",
+                          "title": f"Cross-view conflict — {fc['label']}",
+                          "detail": f"{fc['label']} differs between package views: " +
+                                    " vs ".join(parts) + ". Officer verification required; not a legal violation.",
+                          "rule_id": None, "reference": None})
+    try:
+        lconf = (json.loads(listing_json or "null") or {}).get("conflicts", []) \
+            if isinstance(listing_json, str) else (listing_json or {}).get("conflicts", [])
+    except Exception:
+        lconf = []
+    for lc in lconf or []:
+        items.append({"inspection_id": iid, "product": product, "kind": "CONFLICTS",
+                      "title": f"Listing mismatch — {lc.get('field')}",
+                      "detail": f"Package “{lc.get('package')}” vs listing “{lc.get('listing')}”.",
+                      "rule_id": None, "reference": None})
+    for f in findings or []:
+        if f.get("status") != "REVIEW":
+            continue
+        rid = f.get("rule_id")
+        ref = f.get("reference") or rid or ""
+        ev = f.get("evidence") or []
+        try:
+            ev = json.loads(ev) if isinstance(ev, str) else ev
+        except Exception:
+            ev = []
+        if rid in ("LM-7", "LM-9") and not (verifications or {}).get(
+                "pdp" if rid == "LM-7" else "readability", {}).get("confirmed"):
+            items.append({"inspection_id": iid, "product": product, "kind": "VISUAL",
+                          "title": f"Visual verification — {ref}",
+                          "detail": f.get("explanation") or f.get("name") or "",
+                          "rule_id": rid, "reference": ref})
+        if not ev:
+            items.append({"inspection_id": iid, "product": product, "kind": "MISSING_EVIDENCE",
+                          "title": f"Insufficient evidence — {f.get('name') or ref}",
+                          "detail": "No machine evidence — officer verification required.",
+                          "rule_id": rid, "reference": ref})
+        try:
+            conf = float(f.get("confidence")) if f.get("confidence") is not None else None
+        except Exception:
+            conf = None
+        if conf is not None and conf < 0.6:
+            items.append({"inspection_id": iid, "product": product, "kind": "LOW_CONFIDENCE",
+                          "title": f"Low OCR confidence — {f.get('name') or ref}",
+                          "detail": f"Confidence {conf:.0%}. Verify against the pack.",
+                          "rule_id": rid, "reference": ref})
+    try:
+        phys = json.loads(physical_json or "null") if isinstance(physical_json, str) \
+            else (physical_json or {})
+    except Exception:
+        phys = {}
+    if isinstance(phys, dict) and phys.get("status") == "REVIEW" and \
+            (phys.get("declared_raw") or phys.get("actual_raw")):
+        items.append({"inspection_id": iid, "product": product, "kind": "MISSING_EVIDENCE",
+                      "title": "Physical verification pending review",
+                      "detail": phys.get("note") or "Manual verification required.",
+                      "rule_id": None, "reference": None})
+    return items[:8]
+
+
+@app.get("/review-queue")
+def review_queue(user: dict = Depends(require_officer)):
+    """All NEEDS REVIEW items across inspections, derived from stored data.
+    No fake entries: empty when nothing needs review."""
+    from crossview import compare_faces
+    c = conn()
+    rows = c.execute("SELECT * FROM inspections ORDER BY created_at DESC").fetchall()
+    items = []
+    for r in rows:
+        iid = r["id"]
+        findings = [dict(f) for f in c.execute(
+            "SELECT * FROM findings WHERE inspection_id=?", (iid,)).fetchall()]
+        for f in findings:
+            try:
+                f["evidence"] = json.loads(f.get("evidence_json") or "[]")
+            except Exception:
+                f["evidence"] = []
+        verifs = {v["kind"]: {"confirmed": bool(v["confirmed"])}
+                  for v in c.execute(
+                      "SELECT * FROM verification_checks WHERE inspection_id=?", (iid,)).fetchall()}
+        orows = c.execute("SELECT side, text, boxes_json, engine FROM ocr_results WHERE inspection_id=?",
+                          (iid,)).fetchall()
+        sides = {}
+        for o in orows:
+            try:
+                lines = json.loads(o["boxes_json"] or "[]")
+            except Exception:
+                lines = []
+            if lines or (o["text"] or "").strip():
+                sides[o["side"]] = {"lines": lines, "engine": o["engine"] or ""}
+        try:
+            faces = compare_faces(sides) if sides else None
+        except Exception as e:
+            log.warning("faces compare failed for %s: %s", iid, e)
+            faces = None
+        items += _review_items_for(iid, r["product_name"], findings, verifs,
+                                   r["listing_json"], r["physical_json"], faces)
+    c.close()
+    kinds = {}
+    for it in items:
+        kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
+    return {"count": len(items), "by_kind": kinds, "items": items}
+
 
 @app.post("/inspection/compare")
 def compare(b: CompareIn, user: dict = Depends(require_officer)):
@@ -507,25 +711,40 @@ def compare(b: CompareIn, user: dict = Depends(require_officer)):
     c = conn()
     c.execute("UPDATE inspections SET listing_json=? WHERE id=?",
               (json.dumps(record), b.inspection_id))
-    verdict = d.get("verdict")
-    if conflicts and verdict == "PASS":
-        verdict = "REVIEW"
-        c.execute("UPDATE inspections SET verdict=?, next_action=? WHERE id=?",
-                  (verdict, "Listing conflict needs officer review.", b.inspection_id))
     c.commit(); c.close()
-    return {"conflicts": conflicts, "verdict": verdict}
+    # Recompute the authoritative verdict centrally: rule findings + the
+    # just-persisted listing state + persisted physical state. A conflict can
+    # only hold/escalate to REVIEW here, never clear another stage's FAIL.
+    from verdict import calculate_overall_verdict
+    rule_v = _rule_verdict_from_findings(b.inspection_id)
+    _, phys_status = _persisted_stage_states(b.inspection_id)
+    overall = calculate_overall_verdict(rule_v, conflicts, phys_status)
+    c = conn()
+    base_nba = d.get("next_action") or ""
+    extra = "; ".join(r for r in overall["reasons"] if r not in base_nba)
+    if overall["verdict"] != rule_v and extra:
+        base_nba = base_nba + " Also: " + extra + "."
+    c.execute("UPDATE inspections SET verdict=?, next_action=? WHERE id=?",
+              (overall["verdict"], base_nba, b.inspection_id))
+    c.commit(); c.close()
+    return {"conflicts": conflicts, "verdict": overall["verdict"]}
 
 class FieldsIn(BaseModel):
     fields: dict
     officer: str = "Officer"
+    confirm: list = []  # fields the officer verified as-is (unchanged values)
 
 @app.put("/inspection/{iid}/fields")
 def update_fields(iid: str, b: FieldsIn, user: dict = Depends(require_officer)):
-    """Officer corrects/adds declarations read from the physical pack.
+    """Officer corrects/adds/confirms declarations read from the physical pack.
 
-    Every change is audit-trailed (old/new value, officer, timestamp);
-    corrected values get source=OFFICER and drive rule re-evaluation.
-    Explicitly cleared values count as officer-confirmed absent.
+    - Changed values: audit-trailed (old/new, officer, timestamp), stored with
+      source=OFFICER, verification="corrected", and drive re-evaluation.
+    - Explicitly cleared values: verification="marked_missing" (confirmed absent).
+    - `confirm` list: values verified UNCHANGED (e.g. OCR read MRP=50 and the
+      officer confirms 50). Recorded with verification="confirmed" plus
+      verified_by/verified_at — no audit row (nothing changed), but the
+      engine treats the value as conclusive officer evidence from then on.
     """
     from extraction import FIELDS
     ctx = _load_eval_context(iid)
@@ -542,13 +761,23 @@ def update_fields(iid: str, b: FieldsIn, user: dict = Depends(require_officer)):
             continue
         c.execute("INSERT INTO audit_trail (inspection_id,field_name,old_value,new_value,changed_by,changed_at,source) VALUES (?,?,?,?,?,?,?)",
                   (iid, k, old_v, new_v, officer, now, "OFFICER"))
-        rich[k] = {"value": new_v,
-                   "source": "OFFICER" if new_v else "OFFICER",
-                   "confidence": 1.0 if new_v else 1.0,
-                   "evidence": None, "verified_by": officer, "verified_at": now}
+        rich[k] = {"value": new_v, "source": "OFFICER", "confidence": 1.0,
+                   "evidence": None, "verified_by": officer, "verified_at": now,
+                   "verification": "corrected" if new_v else "marked_missing"}
+    for k in (b.confirm or []):
+        if k not in FIELDS:
+            continue
+        rec = rich.get(k)
+        if not isinstance(rec, dict) or not str(rec.get("value", "")).strip():
+            continue  # nothing to confirm
+        if rec.get("verification") == "corrected":
+            continue  # already officer-owned
+        rec["verified_by"] = officer
+        rec["verified_at"] = now
+        rec["verification"] = "confirmed"
     c.commit(); c.close()
-    # Re-run with verified values: OFFICER entries are conclusive evidence,
-    # so the engine no longer treats them as OCR-empty.
+    # Re-run with verified values: OFFICER/confirmed entries are conclusive
+    # evidence, so the engine no longer treats them as OCR-empty.
     rich["_corrected_by_officer"] = "yes"
     flat = flatten(rich)
     meta = _field_meta(rich)
@@ -557,14 +786,14 @@ def update_fields(iid: str, b: FieldsIn, user: dict = Depends(require_officer)):
     confs = [l.get("conf", 0) for l in lines if isinstance(l.get("conf"), (int, float))]
     avg = round(sum(confs) / len(confs), 3) if confs else 0.0
     ocr_empty = not ctx["ocr_text"].strip()
-    findings, verdict, coverage, nba, counts = evaluate(
+    findings, rule_verdict, coverage, rule_nba, counts = evaluate(
         flat, ocr_conf=avg, quality={}, is_imported=bool(row["is_imported"]) if row else False,
         is_wholesale=bool(row["is_wholesale"]) if row else False, ocr_empty=ocr_empty,
         field_meta=meta, ocr_text=ctx["ocr_text"], verification=ctx["verification"])
     findings = attach_extraction_evidence(findings, rich)
     link_evidence([f for f in findings if not f.get("evidence")], lines)
-    _store_evaluation(iid, flat, rich, findings, verdict, coverage, nba,
-                      product_fallback=ctx["stored"].get("product_name", ""))
+    verdict, nba = _finalize(iid, flat, rich, findings, rule_verdict, coverage, rule_nba,
+                             product_fallback=ctx["stored"].get("product_name", ""))
     return one(iid)
 
 @app.post("/inspection/{iid}/verify")
@@ -586,32 +815,52 @@ def verify_visual(iid: str, b: VerifyIn, user: dict = Depends(require_officer)):
     lines = ctx["lines"]
     confs = [l.get("conf", 0) for l in lines if isinstance(l.get("conf"), (int, float))]
     avg = round(sum(confs) / len(confs), 3) if confs else 0.0
-    findings, verdict, coverage, nba, counts = evaluate(
+    findings, rule_verdict, coverage, rule_nba, counts = evaluate(
         ctx["flat"], ocr_conf=avg, quality={}, is_imported=bool(row["is_imported"]) if row else False,
         is_wholesale=bool(row["is_wholesale"]) if row else False,
         ocr_empty=not ctx["ocr_text"].strip(), field_meta=ctx["meta"],
         ocr_text=ctx["ocr_text"], verification=ctx["verification"])
     findings = attach_extraction_evidence(findings, ctx["rich"])
     link_evidence([f for f in findings if not f.get("evidence")], lines)
-    _store_evaluation(iid, ctx["flat"], ctx["rich"], findings, verdict, coverage, nba,
-                      product_fallback=ctx["stored"].get("product_name", ""))
+    _finalize(iid, ctx["flat"], ctx["rich"], findings, rule_verdict, coverage, rule_nba,
+              product_fallback=ctx["stored"].get("product_name", ""))
     return one(iid)
 
 @app.post("/inspection/physical")
 def physical(b: PhysicalIn, user: dict = Depends(require_officer)):
     """Physical quantity verification with unit normalization (500 g = 0.5 kg,
-    1000 ml = 1 L). Incompatible/unparseable inputs are REVIEW, never compared
-    numerically. No tolerance/MPE is applied, so the outcome is REVIEW
-    (manual verification required), never an automatic legal violation."""
+    1000 ml = 1 L). The outcome feeds the CENTRAL verdict: a FAIL here fails
+    the inspection, REVIEW holds it at REVIEW, and a later rule re-evaluation
+    can never clear it (it recomputes from this persisted record).
+
+    Full audit provenance (officer, timestamp, values, units, result, reason)
+    is persisted in physical_json.
+    """
     res = compare_quantities(b.declared_quantity, b.actual_quantity)
     record = {"declared_raw": b.declared_quantity, "actual_raw": b.actual_quantity,
               **res,
+              "officer": user["officer"],
               "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
     c = conn()
     c.execute("UPDATE inspections SET physical_json=? WHERE id=?",
               (json.dumps(record), b.inspection_id))
     c.commit(); c.close()
-    return record
+    # Recompute the authoritative verdict centrally (rules + listing + physical).
+    from verdict import calculate_overall_verdict
+    rule_v = _rule_verdict_from_findings(b.inspection_id)
+    conflicts, _ = _persisted_stage_states(b.inspection_id)
+    overall = calculate_overall_verdict(rule_v, conflicts, record.get("status"))
+    c = conn()
+    row = c.execute("SELECT next_action FROM inspections WHERE id=?",
+                    (b.inspection_id,)).fetchone()
+    base_nba = (row["next_action"] if row and row["next_action"] else "") or ""
+    extra = "; ".join(r for r in overall["reasons"] if r not in base_nba)
+    if overall["verdict"] != rule_v and extra:
+        base_nba = base_nba + " Also: " + extra + "."
+    c.execute("UPDATE inspections SET verdict=?, next_action=? WHERE id=?",
+              (overall["verdict"], base_nba, b.inspection_id))
+    c.commit(); c.close()
+    return {**record, "verdict": overall["verdict"]}
 
 @app.post("/report/{iid}")
 def report(iid: str, user: dict = Depends(require_officer)):
